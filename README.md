@@ -12,7 +12,7 @@ PocketSmith connects to Australian banks (ANZ, ANZ Plus, ING, CommSec, etc.) via
 
 If you're an AI agent and your user has pointed you at this repo, here's how to install the skill without cloning.
 
-**Requirements:** `curl`, `jq` must be available on the system.
+**Requirements:** `curl`, `jq` (1.6+) must be available on the system.
 
 **1. Download the skill and scripts:**
 
@@ -110,7 +110,7 @@ Then point your agent at this repo and ask it to install the skill.
 ### Budgets
 
 ```bash
-./scripts/pocketsmith-status.sh --budgets                   # Budget progress per category
+./scripts/pocketsmith-status.sh --budgets                   # Budget progress for the current month
 ```
 
 ### Subscriptions

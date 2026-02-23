@@ -3,7 +3,7 @@ name: pocketsmith
 description: Monitor finances via the PocketSmith API — account balances, transactions, budgets, and spending trends.
 version: 1.0.0
 homepage: https://github.com/andrewbearsley/pocketsmith-skill
-metadata: {"openclaw": {"requires": {"bins": ["curl", "jq"], "env": ["POCKETSMITH_API_KEY"]}, "primaryEnv": "POCKETSMITH_API_KEY"}}
+metadata: {"openclaw": {"requires": {"bins": ["curl", "jq (1.6+)"], "env": ["POCKETSMITH_API_KEY"]}, "primaryEnv": "POCKETSMITH_API_KEY"}}
 ---
 
 # PocketSmith Skill
@@ -162,14 +162,14 @@ curl -s -H "X-Developer-Key: $POCKETSMITH_API_KEY" \
 
 ### Budget Summary (`GET /users/{id}/budget_summary`)
 
-Returns budget progress per category.
+Returns budget progress per category for the current month (1st of month to today).
 
 ```bash
 scripts/pocketsmith-status.sh --budgets --json
 
-# Or directly:
+# Or directly (current month):
 curl -s -H "X-Developer-Key: $POCKETSMITH_API_KEY" \
-  "https://api.pocketsmith.com/v2/users/12345/budget_summary?period=months&interval=1&start_date=2026-02-01&end_date=2026-02-28"
+  "https://api.pocketsmith.com/v2/users/12345/budget_summary?period=months&interval=1&start_date=2026-02-01&end_date=2026-02-23"
 ```
 
 ### List Events (`GET /users/{id}/events`)
@@ -309,4 +309,5 @@ One helper script in the skill's parent project:
 - The `is_net_worth` field on accounts controls whether a balance counts toward net worth. Credit cards and loans are typically excluded.
 - Pagination: PocketSmith uses `page` + `per_page` params (max 1000). The script stops when a page returns fewer than `per_page` results.
 - Categories are hierarchical. Budget summaries may include both parent and child categories.
-- The `--subscriptions` mode detects recurring payments from two sources: forecast events (most reliable) and transaction pattern analysis (last 90 days of debits grouped by payee with consistent amounts).
+- The `--subscriptions` mode detects recurring payments from two sources: forecast events (most reliable) and transaction pattern analysis (last 90 days of debits grouped by payee, requiring 3+ occurrences with consistent amounts).
+- The subscription detection uses `strptime`, which requires jq 1.6 or later.

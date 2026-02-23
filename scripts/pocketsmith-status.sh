@@ -4,15 +4,16 @@
 #
 # Usage: ./pocketsmith-status.sh [--raw] [--json] [--transactions] [--budgets]
 #                                [--subscriptions] [--days N] [--account NAME]
+#   (default)         Account summary with balances
 #   --raw             Output raw JSON from the API
 #   --json            Output parsed JSON with normalised structure
 #   --transactions    Recent transactions (default: last 7 days)
-#   --budgets         Budget progress per category
+#   --budgets         Budget progress for the current month
 #   --subscriptions   Detected recurring payments (90-day window)
 #   --days N          Transaction history period (default: 7)
 #   --account NAME    Filter by account or institution name (partial match)
 #
-# Requires: curl, jq
+# Requires: curl, jq (1.6+)
 # Environment: POCKETSMITH_API_KEY
 
 set -euo pipefail
@@ -29,6 +30,7 @@ done
 # --- Configuration ---
 
 API_BASE="https://api.pocketsmith.com/v2"
+MAX_PAGES=50
 POCKETSMITH_API_KEY="${POCKETSMITH_API_KEY:-}"
 
 if [ -z "$POCKETSMITH_API_KEY" ]; then
@@ -53,9 +55,21 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --raw)            OUTPUT_MODE="raw"; shift ;;
     --json)           OUTPUT_MODE="json"; shift ;;
-    --transactions)   MODE="transactions"; shift ;;
-    --budgets)        MODE="budgets"; shift ;;
-    --subscriptions)  MODE="subscriptions"; shift ;;
+    --transactions)
+      if [ -n "$MODE" ]; then
+        echo "Error: Cannot combine --$MODE with --transactions." >&2; exit 1
+      fi
+      MODE="transactions"; shift ;;
+    --budgets)
+      if [ -n "$MODE" ]; then
+        echo "Error: Cannot combine --$MODE with --budgets." >&2; exit 1
+      fi
+      MODE="budgets"; shift ;;
+    --subscriptions)
+      if [ -n "$MODE" ]; then
+        echo "Error: Cannot combine --$MODE with --subscriptions." >&2; exit 1
+      fi
+      MODE="subscriptions"; shift ;;
     --days)
       shift
       if [[ $# -eq 0 ]] || [[ "$1" == --* ]]; then
@@ -76,10 +90,11 @@ while [[ $# -gt 0 ]]; do
       ACCOUNT_FILTER="${1#--account=}"; shift ;;
     --help|-h)
       echo "Usage: $0 [--raw] [--json] [--transactions] [--budgets] [--subscriptions] [--days N] [--account NAME]"
+      echo "  (default)         Account summary with balances"
       echo "  --raw             Output raw JSON from the API"
       echo "  --json            Output parsed JSON with normalised structure"
       echo "  --transactions    Recent transactions (default: last 7 days)"
-      echo "  --budgets         Budget progress per category"
+      echo "  --budgets         Budget progress for the current month"
       echo "  --subscriptions   Detected recurring payments (90-day window)"
       echo "  --days N          Transaction history period (default: 7)"
       echo "  --account NAME    Filter by account or institution name (partial match)"
@@ -92,9 +107,14 @@ while [[ $# -gt 0 ]]; do
 done
 
 # Validate --days is a positive integer
-if ! [[ "$DAYS" =~ ^[0-9]+$ ]] || [ "$DAYS" -eq 0 ]; then
-  echo "Error: --days must be a positive integer, got '$DAYS'." >&2
+if ! [[ "$DAYS" =~ ^[0-9]+$ ]] || [ "$DAYS" -eq 0 ] || [ "$DAYS" -gt 3650 ]; then
+  echo "Error: --days must be between 1 and 3650, got '$DAYS'." >&2
   exit 1
+fi
+
+# Warn about ignored flags
+if [ "$MODE" = "subscriptions" ] && [ -n "$ACCOUNT_FILTER" ]; then
+  echo "Warning: --account is not supported with --subscriptions; showing all accounts." >&2
 fi
 
 # --- Helper functions ---
@@ -113,13 +133,22 @@ date_today() {
   date '+%Y-%m-%d'
 }
 
-# API request helper
+date_first_of_month() {
+  if [[ "$OSTYPE" == "darwin"* ]]; then
+    date -v1d '+%Y-%m-%d'
+  else
+    date -d "$(date '+%Y-%m-01')" '+%Y-%m-%d'
+  fi
+}
+
+# API request helper — rejects redirects to prevent credential leak
 api_get() {
   local url="$1" context="$2"
   local response http_code
 
   response=$(curl -s -w '\n%{http_code}' \
-    -H "X-Developer-Key: ${POCKETSMITH_API_KEY}" \
+    --max-redirs 0 \
+    --config <(printf -- '-H "X-Developer-Key: %s"\n' "$POCKETSMITH_API_KEY") \
     -H "Accept: application/json" \
     "$url" --max-time 30) || {
     echo "Error: Failed to connect to PocketSmith API during $context (network error or timeout)." >&2
@@ -189,15 +218,12 @@ api_get_all() {
 
     response=$(api_get "$url" "$context (page $page)") || return 1
 
-    local response_type
-    response_type=$(echo "$response" | jq -r 'type')
+    IFS=$'\t' read -r response_type page_count < <(echo "$response" | jq -r '[type, length] | @tsv')
+
     if [ "$response_type" != "array" ]; then
       echo "Error: Expected array from PocketSmith API during $context, got $response_type." >&2
       return 1
     fi
-
-    local page_count
-    page_count=$(echo "$response" | jq 'length')
 
     if [ "$page_count" -eq 0 ]; then
       break
@@ -211,8 +237,8 @@ api_get_all() {
 
     page=$((page + 1))
 
-    # Safety limit
-    if [ "$page" -gt 50 ]; then
+    if [ "$page" -gt "$MAX_PAGES" ]; then
+      echo "Warning: Pagination limit reached ($MAX_PAGES pages). Results may be incomplete." >&2
       break
     fi
   done
@@ -260,8 +286,7 @@ if [ "$MODE" = "subscriptions" ]; then
   SUB_TRANSACTIONS=$(api_get_all "${API_BASE}/users/${USER_ID}/transactions?start_date=${SUB_START}&end_date=${SUB_END}" "subscription transactions") || exit 1
 
   if [ "$OUTPUT_MODE" = "raw" ]; then
-    jq -n --argjson events "$EVENTS" --argjson transactions "$SUB_TRANSACTIONS" \
-      '{events: $events, transactions: $transactions}'
+    echo "$EVENTS" "$SUB_TRANSACTIONS" | jq -s '{events: .[0], transactions: .[1]}'
     exit 0
   fi
 
@@ -335,6 +360,7 @@ if [ "$MODE" = "subscriptions" ]; then
         min_amount: (.amounts | min),
         max_amount: (.amounts | max)
       } |
+      select(.avg_amount > 0) |
       select((.max_amount - .min_amount) / .avg_amount < 0.10 or .max_amount == .min_amount) |
 
       . + {
@@ -351,6 +377,7 @@ if [ "$MODE" = "subscriptions" ]; then
       . + {
         avg_interval: (.intervals | add / length)
       } |
+      select(.avg_interval > 0) |
       . + {
         frequency: (
           if .avg_interval <= 10 then "/wk"
@@ -366,17 +393,13 @@ if [ "$MODE" = "subscriptions" ]; then
   ')
 
   if [ "$OUTPUT_MODE" = "json" ]; then
-    jq -n \
-      --argjson events "$EVENTS_WITH_MONTHLY" \
-      --argjson detected "$DETECTED" \
-      --arg currency "$BASE_CURRENCY" \
-      '{
-        from_events: [$events[] | {payee, amount, frequency, category, monthly_cost}],
-        detected_from_transactions: [$detected[] | {payee, approximate_amount: .avg_amount, frequency, occurrences, monthly_cost}],
-        currency: $currency,
-        events_monthly_total: ([$events[].monthly_cost] | add // 0),
-        detected_monthly_total: ([$detected[].monthly_cost] | add // 0)
-      }'
+    echo "$EVENTS_WITH_MONTHLY" "$DETECTED" | jq -s --arg currency "$BASE_CURRENCY" '{
+      from_events: [.[0][] | {payee, amount, frequency, category, monthly_cost}],
+      detected_from_transactions: [.[1][] | {payee, approximate_amount: .avg_amount, frequency, occurrences, monthly_cost}],
+      currency: $currency,
+      events_monthly_total: ([.[0][].monthly_cost] | add // 0),
+      detected_monthly_total: ([.[1][].monthly_cost] | add // 0)
+    }'
     exit 0
   fi
 
@@ -393,7 +416,12 @@ if [ "$MODE" = "subscriptions" ]; then
     echo "  ------------------------------------"
     while IFS=$'\t' read -r payee amount freq category; do
       printf "    %-24s \$%s%-6s  %s\n" "$payee" "$amount" "$freq" "$category"
-    done < <(echo "$EVENTS_WITH_MONTHLY" | jq -r '.[] | [.payee, (.amount | . * 100 | round / 100 | tostring), .frequency, .category] | @tsv')
+    done < <(echo "$EVENTS_WITH_MONTHLY" | jq -r '.[] | [
+      (.payee | gsub("[\\t\\n\\r]"; " "))[:24],
+      (.amount | . * 100 | round / 100 | tostring),
+      .frequency,
+      .category
+    ] | @tsv')
   fi
 
   DETECTED_COUNT=$(echo "$DETECTED" | jq 'length')
@@ -403,7 +431,12 @@ if [ "$MODE" = "subscriptions" ]; then
     echo "  ------------------------------------"
     while IFS=$'\t' read -r payee amount freq count; do
       printf "    %-24s ~\$%s%-6s  (%s occurrences)\n" "$payee" "$amount" "$freq" "$count"
-    done < <(echo "$DETECTED" | jq -r '.[] | [.payee, (.avg_amount | . * 100 | round / 100 | tostring), .frequency, (.occurrences | tostring)] | @tsv')
+    done < <(echo "$DETECTED" | jq -r '.[] | [
+      (.payee | gsub("[\\t\\n\\r]"; " "))[:24],
+      (.avg_amount | . * 100 | round / 100 | tostring),
+      .frequency,
+      (.occurrences | tostring)
+    ] | @tsv')
   fi
 
   if [ "$EVENT_COUNT" -eq 0 ] && [ "$DETECTED_COUNT" -eq 0 ]; then
@@ -430,8 +463,8 @@ ACCOUNTS_RESPONSE=$(api_get_all "${API_BASE}/users/${USER_ID}/accounts" "account
 if [ -n "$ACCOUNT_FILTER" ]; then
   ACCOUNTS_RESPONSE=$(echo "$ACCOUNTS_RESPONSE" | jq --arg filter "$ACCOUNT_FILTER" '[
     .[] | select(
-      (.title | ascii_downcase | contains($filter | ascii_downcase)) or
-      (.institution.title | ascii_downcase | contains($filter | ascii_downcase))
+      (.title // "" | ascii_downcase | contains($filter | ascii_downcase)) or
+      (.institution.title // "" | ascii_downcase | contains($filter | ascii_downcase))
     )
   ]')
 fi
@@ -518,7 +551,7 @@ fi
 # --- Budgets mode ---
 
 if [ "$MODE" = "budgets" ]; then
-  START_DATE=$(date_days_ago "$DAYS")
+  START_DATE=$(date_first_of_month)
   END_DATE=$(date_today)
 
   BUDGETS=$(api_get "${API_BASE}/users/${USER_ID}/budget_summary?period=months&interval=1&start_date=${START_DATE}&end_date=${END_DATE}" "budget summary") || exit 1
@@ -529,7 +562,17 @@ if [ "$MODE" = "budgets" ]; then
   fi
 
   if [ "$OUTPUT_MODE" = "json" ]; then
-    echo "$BUDGETS" | jq .
+    echo "$BUDGETS" | jq --arg currency "$BASE_CURRENCY" --arg start "$START_DATE" --arg end "$END_DATE" '{
+      budgets: [if type == "array" then .[] | select(.total_budget != null and .total_budget != 0) | {
+        category: (.category.title // "Unknown"),
+        actual: ((.total_actual // 0) | fabs),
+        budget: ((.total_budget // 0) | fabs),
+        percentage: (if .total_budget != 0 then (((.total_actual // 0) | fabs) / ((.total_budget // 0) | fabs) * 100 | round) else 0 end)
+      } else empty end],
+      currency: $currency,
+      period_start: $start,
+      period_end: $end
+    }'
     exit 0
   fi
 
@@ -559,6 +602,7 @@ if [ "$MODE" = "budgets" ]; then
   ' | while IFS=$'\t' read -r category actual budget pct; do
     # Build progress bar (10 chars)
     filled=$((pct / 10))
+    if [ "$filled" -lt 0 ]; then filled=0; fi
     if [ "$filled" -gt 10 ]; then filled=10; fi
     empty=$((10 - filled))
     bar=""
@@ -609,15 +653,13 @@ NET_WORTH=$(echo "$ACCOUNTS_RESPONSE" | jq '[
 ] | add // 0 | . * 100 | round / 100')
 
 if [ "$OUTPUT_MODE" = "json" ]; then
-  jq -n \
-    --argjson institutions "$INSTITUTIONS" \
-    --argjson net_worth "$NET_WORTH" \
+  echo "$INSTITUTIONS" | jq --argjson net_worth "$NET_WORTH" \
     --arg user_name "$USER_NAME" \
     --arg user_id "$USER_ID" \
     --arg currency "$BASE_CURRENCY" \
     '{
       user: {id: ($user_id | tonumber), name: $user_name, base_currency: $currency},
-      institutions: $institutions,
+      institutions: .,
       net_worth: $net_worth,
       fetched_at: (now | strftime("%Y-%m-%dT%H:%M:%S"))
     }'
