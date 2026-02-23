@@ -278,11 +278,12 @@ fi
 
 if [ "$MODE" = "subscriptions" ]; then
   # Fetch events (recurring transactions from forecast)
-  EVENTS=$(api_get_all "${API_BASE}/users/${USER_ID}/events" "events") || exit 1
-
-  # Fetch 90 days of debit transactions for pattern detection
+  # The events endpoint requires start_date and end_date parameters
   SUB_START=$(date_days_ago 90)
   SUB_END=$(date_today)
+  EVENTS=$(api_get_all "${API_BASE}/users/${USER_ID}/events?start_date=${SUB_START}&end_date=${SUB_END}" "events") || exit 1
+
+  # Fetch 90 days of debit transactions for pattern detection
   SUB_TRANSACTIONS=$(api_get_all "${API_BASE}/users/${USER_ID}/transactions?start_date=${SUB_START}&end_date=${SUB_END}" "subscription transactions") || exit 1
 
   if [ "$OUTPUT_MODE" = "raw" ]; then
@@ -291,10 +292,14 @@ if [ "$MODE" = "subscriptions" ]; then
   fi
 
   # Parse forecast events into recurring subscriptions
+  # Events API returns individual occurrences — deduplicate by series_id
+  # Events have no payee/title field; use note, then category name as label
   PARSED_EVENTS=$(echo "$EVENTS" | jq '[
-    .[] | select(.repeat_type != null and .repeat_type != "" and .repeat_type != "none") |
+    [.[] | select(.repeat_type != null and .repeat_type != "" and .repeat_type != "none")] |
+    group_by(.series_id) |
+    .[] | .[0] |
     {
-      payee: (.payee // .title // "Unknown"),
+      payee: (.note // .category.title // "Unknown"),
       amount: ((.amount // 0) | fabs),
       category: (.category.title // "Uncategorised"),
       repeat_type: .repeat_type,
